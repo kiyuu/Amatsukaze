@@ -20,6 +20,7 @@ namespace Amatsukaze.Server
         public int Id { get; private set; }
         
         private EncodeServer server;
+        private readonly Func<bool, Task<object>> processItem;
         private RollingTextLines logText;
         private RollingTextLines consoleText = new RollingTextLines(500);
 
@@ -46,10 +47,15 @@ namespace Amatsukaze.Server
             return (item != null) ? item.Id : -1;
         }
 
-        public TranscodeWorker(int id, EncodeServer server)
+        public TranscodeWorker(int id, EncodeServer server) : this(id, server, null)
+        {
+        }
+
+        internal TranscodeWorker(int id, EncodeServer server, Func<bool, Task<object>> processItem)
         {
             this.Id = id;
             this.server = server;
+            this.processItem = processItem ?? ProcessItem;
         }
 
         public override void OnAddLine(string text)
@@ -374,7 +380,7 @@ namespace Amatsukaze.Server
             }
         }
 
-        private LogItem FailLogItem(QueueItem item, string profile, string reason, DateTime start, DateTime finish)
+        private static LogItem FailLogItem(QueueItem item, string profile, string reason, DateTime start, DateTime finish)
         {
             return new LogItem()
             {
@@ -472,7 +478,7 @@ namespace Amatsukaze.Server
             };
         }
 
-        private CheckLogItem MakeCheckLogItem(ProcMode mode, bool success,
+        private static CheckLogItem MakeCheckLogItem(ProcMode mode, bool success,
             QueueItem item, string profile, string reason, DateTime start, DateTime finish)
         {
             return new CheckLogItem()
@@ -990,10 +996,6 @@ namespace Amatsukaze.Server
                     Path.GetFileName(localdst)) + "-enc.json";
                 string logpath = GetOutputLogPath(
                     item.Mode, dstpath, profile.DisableLogFile, profile.EnableCMLogFile);
-                if (logpath != null)
-                {
-                    Directory.CreateDirectory(Path.GetDirectoryName(logpath));
-                }
                 string jlscmd = (serviceSetting?.DisableCMCheck ?? true) ?
                     null :
                     (!string.IsNullOrEmpty(profile.JLSCommandFile) ? profile.JLSCommandFile
@@ -1051,6 +1053,10 @@ namespace Amatsukaze.Server
 
                 int exitCode = -1;
                 logText = new RollingTextLines(1 * 1024 * 1024);
+                string[] finishedLog = null;
+                var logBase = item.IsCheck
+                    ? server.GetCheckLogFileBase(item.EncodeStart)
+                    : server.GetLogFileBase(item.EncodeStart);
 
                 try
                 {
@@ -1108,8 +1114,9 @@ namespace Amatsukaze.Server
                         }
                         finally
                         {
-                            logWriter?.Close();
+                            var writer = logWriter;
                             logWriter = null;
+                            finishedLog = await FinishProcessLogAsync(logBase + ".txt", writer);
                         }
 
                         exitCode = p.Process.ExitCode;
@@ -1144,35 +1151,16 @@ namespace Amatsukaze.Server
                 DateTime finish = DateTime.Now;
                 item.EncodeTime = finish - start;
 
-                if (needCopy)
+                if (localsrc != null)
                 {
-                    File.Delete(localsrc);
+                    await DeleteTemporaryInputAsync(localsrc, null, Id);
+                    localsrc = null;
                 }
 
                 // ログを整形したテキストに置き換える
                 if (logpath != null)
                 {
-                    using (var fs = new StreamWriter(File.Create(logpath), Util.AmatsukazeDefaultEncoding))
-                    {
-                        foreach (var str in logText.TextLines)
-                        {
-                            fs.WriteLine(str);
-                        }
-                    }
-                }
-
-                // 専用フォルダにログを出力
-                string logbase = item.IsCheck
-                    ? server.GetCheckLogFileBase(start)
-                    : server.GetLogFileBase(start);
-                Directory.CreateDirectory(Path.GetDirectoryName(logbase));
-                string dstlog = logbase + ".txt";
-                using (var fs = new StreamWriter(File.Create(dstlog), Util.AmatsukazeDefaultEncoding))
-                {
-                    foreach (var str in logText.TextLines)
-                    {
-                        fs.WriteLine(str);
-                    }
+                    await LogWriter.RewriteAsync(logpath, finishedLog, Util.AmatsukazeDefaultEncoding);
                 }
 
                 logText = null;
@@ -1203,7 +1191,7 @@ namespace Amatsukaze.Server
                     // 出力Jsonを専用フォルダにコピー
                     if (File.Exists(json))
                     {
-                        string dstjson = logbase + ".json";
+                        string dstjson = logBase + ".json";
                         File.Move(json, dstjson);
                         json = dstjson;
                     }
@@ -1288,8 +1276,57 @@ namespace Amatsukaze.Server
             {
                 if (tmpBase != null)
                 {
-                    File.Delete(tmpBase);
+                    await DeleteTemporaryInputAsync(localsrc, tmpBase, Id);
                 }
+            }
+        }
+
+        internal async Task<string[]> FinishProcessLogAsync(string localPath, LogWriter writer)
+        {
+            try
+            {
+                Flush();
+                var lines = logText.TextLines.ToArray();
+                Directory.CreateDirectory(Path.GetDirectoryName(localPath));
+                File.WriteAllLines(localPath, lines, Util.AmatsukazeDefaultEncoding);
+                return lines;
+            }
+            finally
+            {
+                if (writer != null)
+                {
+                    await writer.CloseAsync();
+                }
+            }
+        }
+
+        internal static async Task DeleteTemporaryInputAsync(string inputCopy, string reservation, int workerId)
+        {
+            var cleanup = Task.Run(() =>
+            {
+                foreach (var path in new[] { inputCopy, reservation })
+                {
+                    if (path == null)
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        File.Delete(path);
+                    }
+                    catch (Exception error) when (error is IOException || error is UnauthorizedAccessException)
+                    {
+                        Util.AddLog(workerId, $"一時入力の削除に失敗: {path}", error);
+                    }
+                }
+            });
+            try
+            {
+                await cleanup.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            catch (TimeoutException error)
+            {
+                Util.AddLog(workerId, $"一時入力の削除を待機中にタイムアウト: {inputCopy ?? reservation}", error);
             }
         }
 
@@ -1335,6 +1372,29 @@ namespace Amatsukaze.Server
             {
                 await MoveWithRetry(item);
             }
+        }
+
+        internal static object CompleteLogWriteFailure(QueueItem item, string reason, DateTime finish)
+        {
+            item.FailReason = reason;
+            item.EncodeTime = finish - item.EncodeStart;
+            if (item.State == QueueState.Canceled)
+            {
+                reason = "キャンセルされました。 " + reason;
+            }
+            else
+            {
+                item.State = QueueState.Failed;
+            }
+
+            if (item.IsCheck)
+            {
+                return MakeCheckLogItem(item.Mode, false, item, item.Profile.Name, reason, item.EncodeStart, finish);
+            }
+
+            var log = FailLogItem(item, item.Profile.Name, reason, item.EncodeStart, finish);
+            log.Tags = item.Tags;
+            return log;
         }
 
         private StateChangeEvent? EventFromItem(QueueItem item)
@@ -1405,7 +1465,7 @@ namespace Amatsukaze.Server
                     item.ConsoleId = Id;
                     waitList.Add(server.NotifyQueueItemUpdate(item));
                     waitList.Add(server.RequestState(StateChangeEvent.EncodeStarted));
-                    logItem = await ProcessItem(forceStart);
+                    logItem = await processItem(forceStart);
                 }
 
                 if (logItem == null)
@@ -1587,6 +1647,14 @@ namespace Amatsukaze.Server
                 return result;
 
             }
+            catch (EncodeLogWriteException e)
+            {
+                var entry = CompleteLogWriteFailure(item, e.Message, DateTime.Now);
+                Util.AddLog(Id, $"ジョブ {item.Id}: {e.Message}", e);
+                var history = entry is CheckLogItem check ? server.AddCheckLog(check) : server.AddEncodeLog((LogItem)entry);
+                await Task.WhenAll(server.NotifyQueueItemUpdate(item), server.RequestState(EventFromItem(item)), history);
+                return false;
+            }
             catch (Exception e)
             {
                 string hint = e is IOException || e is UnauthorizedAccessException
@@ -1603,6 +1671,7 @@ namespace Amatsukaze.Server
             }
             finally
             {
+                logText = null;
                 item = null;
             }
         }
