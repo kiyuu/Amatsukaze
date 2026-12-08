@@ -378,7 +378,10 @@ namespace Amatsukaze.Server
 
         public void Flush()
         {
-            OutLine();
+            if (rawtext.Count > 0)
+            {
+                OutLine();
+            }
             isCR = false;
         }
 
@@ -1686,93 +1689,374 @@ namespace Amatsukaze.Server
     }
 
     // ログ書き込みができなくても処理を続行させる
+    internal sealed class EncodeLogWriteException : Exception
+    {
+        public EncodeLogWriteException(string path, string operation, int attempts, Exception cause)
+            : base($"エンコードログの{operation}に失敗 (試行回数: {attempts}): {path}: {cause.Message}", cause)
+        {
+        }
+    }
+
     public class LogWriter
     {
-        private string fileName;
-        private Task writeThread;
-        private BufferBlock<byte[]> writeQ = new BufferBlock<byte[]>();
+        private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(3);
+        internal static readonly TimeSpan FinishTimeout = TimeSpan.FromSeconds(30);
+        private static readonly ConcurrentDictionary<string, byte> activeWrites = new(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        private const int MaxAttempts = 6;
+        // ログ書き込みが止まってもキューが際限なく育たないようバイト数と件数の両方に上限を置く。
+        // 上限を超えた分は新しいログを捨て、捨てた量は DroppedLogBytes で記録する。
+        private const int MaxQueuedLogMessages = 8192;
+        private const int DefaultMaxQueuedLogBytes = 8 * 1024 * 1024;
+        private readonly string fileName;
+        private readonly Task writeThread;
+        private readonly BufferBlock<byte[]> writeQ = new BufferBlock<byte[]>();
+        private readonly CancellationTokenSource stop = new CancellationTokenSource();
+        private readonly TimeSpan retryDelay;
+        private readonly int maxQueuedLogBytes;
+        private int attempts;
+        private int queuedLogMessages;
+        private long queuedLogBytes;
+        private long droppedLogBytes;
+        private long droppedLogBytesReported;
+        private readonly object droppedReportGate = new();
 
-        public LogWriter(string fileName)
+        internal long QueuedLogBytes => Interlocked.Read(ref queuedLogBytes);
+
+        internal long DroppedLogBytes => Interlocked.Read(ref droppedLogBytes);
+
+        public LogWriter(string fileName) : this(fileName, RetryDelay, OpenLog,
+            parent => Directory.CreateDirectory(parent))
         {
-            this.fileName = fileName;
-            this.writeThread = Task.Run(() => { WriteThread(); });
         }
 
-        private void WriteThread()
+        internal LogWriter(string fileName, TimeSpan retryDelay, Func<string, FileMode, Stream> open,
+            Action<string> prepareDirectory = null, int maxQueuedLogBytes = DefaultMaxQueuedLogBytes)
         {
-            var fs = File.Create(fileName);
-            Action forceClose = () =>
+            this.fileName = Path.GetFullPath(fileName);
+            this.retryDelay = retryDelay;
+            this.maxQueuedLogBytes = maxQueuedLogBytes;
+            writeThread = StartExclusiveWrite(this.fileName, "作成", () => WriteThreadAsync(open, prepareDirectory));
+            if (writeThread.IsFaulted)
             {
-                if (fs != null)
+                writeQ.Complete();
+            }
+        }
+
+        private static Task StartExclusiveWrite(string path, string operation, Func<Task> write)
+        {
+            if (!activeWrites.TryAdd(path, 0))
+            {
+                return Task.FromException(new EncodeLogWriteException(path, operation, 0,
+                    new IOException("同じパスへの先行ログ書き込みが終了していません。")));
+            }
+
+            return Task.Run(async () =>
+            {
+                try
                 {
+                    await write().ConfigureAwait(false);
+                }
+                finally
+                {
+                    // タイムアウト後も、発行済みの I/O が戻るまでは同じパスを別のジョブに渡さない。
+                    activeWrites.TryRemove(path, out _);
+                }
+            });
+        }
+
+        private static Stream OpenLog(string path, FileMode mode)
+            => new FileStream(path, mode, FileAccess.Write, FileShare.Read, 1);
+
+        private async Task WriteThreadAsync(Func<string, FileMode, Stream> open, Action<string> prepareDirectory)
+        {
+            Stream stream = null;
+            long position = 0;
+            try
+            {
+                RunWithRetry(fileName, "作成", retryDelay, stop.Token,
+                    attempt => Volatile.Write(ref attempts, attempt), () =>
+                    {
+                        prepareDirectory?.Invoke(Path.GetDirectoryName(fileName));
+                        stop.Token.ThrowIfCancellationRequested();
+                        stream = open(fileName, FileMode.Create);
+                    });
+
+                while (await writeQ.OutputAvailableAsync(stop.Token).ConfigureAwait(false))
+                {
+                    if (!writeQ.TryReceive(out var data))
+                    {
+                        continue;
+                    }
+                    ReleaseQueued(data.Length);
+
+                    var itemWritten = false;
                     try
                     {
-                        fs.Close();
-                    }
-                    catch (Exception) { }
-                    finally
-                    {
-                        fs = null;
-                    }
-                }
-            };
-            while(true)
-            {
-                var data = writeQ.Receive();
-                if(data == null)
-                {
-                    break;
-                }
-                int retry = 0;
-                while(true)
-                {
-                    if (fs != null)
-                    {
-                        try
+                    RunWithRetry(fileName, "書き込み", retryDelay, stop.Token,
+                        attempt => Volatile.Write(ref attempts, attempt), () =>
                         {
-                            fs.Write(data, 0, data.Length);
-                            fs.Flush();
-                            break;
-                        }
-                        catch (Exception) { }
-
-                        forceClose();
-                    }
-
-                    if(retry++ >= 5)
-                    {
-                        // 十分再試行したら、諦める
-                        while (writeQ.TryReceive(out data)) ;
-                        break;
-                    }
-
-                    // 書き込みに失敗したら少し待ってやり直す
-                    Thread.Sleep(3000);
-
-                    try
-                    {
-                        fs = File.OpenWrite(fileName);
+                            itemWritten = false;
+                            try
+                            {
+                                stream ??= open(fileName, FileMode.Open);
+                                stop.Token.ThrowIfCancellationRequested();
+                                stream.Position = position;
+                                stream.Write(data, 0, data.Length);
+                                itemWritten = true;
+                                stop.Token.ThrowIfCancellationRequested();
+                                stream.Flush();
+                                position += data.Length;
+                            }
+                            catch (Exception error) when (error is IOException || error is UnauthorizedAccessException)
+                            {
+                                try { stream?.Dispose(); }
+                                catch (Exception) { }
+                                finally { stream = null; }
+                                throw;
+                            }
+                        });
                     }
                     catch (Exception)
                     {
-                        fs = null;
+                        // 受け取り済みの1件が書けなかった分も破棄として数える。
+                        // ただし、書き込み自体が終わった後にキャンセルで中断した場合は破棄と数えない。
+                        if (!itemWritten)
+                        {
+                            Interlocked.Add(ref droppedLogBytes, data.Length);
+                        }
+                        throw;
                     }
                 }
             }
-            forceClose();
+            finally
+            {
+                writeQ.Complete();
+                DrainQueue();
+                try { stream?.Dispose(); }
+                catch (Exception) { }
+            }
         }
 
-        public void Close()
+        private static void RunWithRetry(string path, string operation, TimeSpan delay,
+            CancellationToken cancellation, Action<int> reportAttempt, Action write)
         {
-            writeQ.Post(null);
-            writeThread.Wait();
+            for (int attempt = 1; ; attempt++)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                reportAttempt(attempt);
+                try
+                {
+                    write();
+                    return;
+                }
+                catch (Exception error) when (error is IOException || error is UnauthorizedAccessException)
+                {
+                    if (attempt == MaxAttempts)
+                    {
+                        throw new EncodeLogWriteException(path, operation, attempt, error);
+                    }
+                    cancellation.WaitHandle.WaitOne(delay);
+                }
+            }
+        }
+
+        private static async Task WaitForWriteAsync(Task work, CancellationTokenSource stop,
+            TimeSpan timeout, string path, string operation, Func<int> getAttempts, TimeProvider clock = null)
+        {
+            try
+            {
+                await work.WaitAsync(timeout, clock ?? TimeProvider.System, CancellationToken.None).ConfigureAwait(false);
+            }
+            // EncodeLogWriteException はここでは包み直さない。作業側で既にパス・操作・試行回数・原因を持つ形に変換済みであり、
+            // 再度包むと原因が二重にネストして診断情報が読みにくくなるため、そのまま素通しする。
+            catch (Exception error) when (error is TimeoutException || error is IOException || error is UnauthorizedAccessException)
+            {
+                stop.Cancel();
+                throw new EncodeLogWriteException(path, operation, getAttempts(), error);
+            }
+            finally
+            {
+                // OS に渡した同期 I/O は、ジョブの待機を打ち切っても遅れて戻ることがある。
+                _ = work.ContinueWith(completed =>
+                {
+                    _ = completed.Exception;
+                    stop.Dispose();
+                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+        }
+
+        public Task CloseAsync() => CloseAsync(FinishTimeout);
+
+        internal async Task CloseAsync(TimeSpan timeout, TimeProvider clock = null)
+        {
+            writeQ.Complete();
+            try
+            {
+                await WaitForWriteAsync(writeThread, stop, timeout, fileName, "書き込み終了",
+                    () => Volatile.Read(ref attempts), clock).ConfigureAwait(false);
+            }
+            finally
+            {
+                DrainQueue();
+                ReportDroppedLogBytes();
+            }
+        }
+
+        // 上限超過で破棄した分を、報告済みバイト数との差分として通知する。
+        // 共有が回復してCloseが成功する場合は失敗例外が出ないため、ここで残しておかないと破棄が無音になる。
+        private void ReportDroppedLogBytes()
+        {
+            lock (droppedReportGate)
+            {
+                // 報告中に破棄が増え続けた場合に終わらなくなるのを防ぐため、繰り返しは3回までにする。
+                // 残りは次回のCloseで報告される。
+                for (int pass = 0; pass < 3; pass++)
+                {
+                    long dropped = Interlocked.Read(ref droppedLogBytes);
+                    long reported = Interlocked.Read(ref droppedLogBytesReported);
+                    if (dropped <= reported)
+                    {
+                        return;
+                    }
+                    try
+                    {
+                        Util.AddLog($"エンコードログの一部が破棄されました (破棄バイト数: {dropped - reported} bytes): {fileName}", null);
+                    }
+                    catch (Exception)
+                    {
+                        // ログ通知の失敗でCloseの結果をマスクせず、報告済みにも進めない（次回Closeで再通知する）。
+                        return;
+                    }
+                    Interlocked.Exchange(ref droppedLogBytesReported, dropped);
+                }
+            }
+        }
+
+        private void DrainQueue()
+        {
+            while (writeQ.TryReceive(out var data))
+            {
+                // 書かれずに捨てられる分も破棄として数える。
+                Interlocked.Add(ref droppedLogBytes, data.Length);
+                ReleaseQueued(data.Length);
+            }
+        }
+
+        private bool TryReserveQueued(int length)
+        {
+            while (true)
+            {
+                int messages = Volatile.Read(ref queuedLogMessages);
+                if (messages >= MaxQueuedLogMessages)
+                {
+                    return false;
+                }
+                if (Interlocked.CompareExchange(ref queuedLogMessages, messages + 1, messages) == messages)
+                {
+                    break;
+                }
+            }
+
+            if (length <= 0)
+            {
+                return true;
+            }
+
+            while (true)
+            {
+                long bytes = Interlocked.Read(ref queuedLogBytes);
+                if (bytes + length > maxQueuedLogBytes)
+                {
+                    Interlocked.Decrement(ref queuedLogMessages);
+                    return false;
+                }
+                if (Interlocked.CompareExchange(ref queuedLogBytes, bytes + length, bytes) == bytes)
+                {
+                    return true;
+                }
+            }
+        }
+
+        private void ReleaseQueued(int length)
+        {
+            Interlocked.Decrement(ref queuedLogMessages);
+            if (length > 0)
+            {
+                Interlocked.Add(ref queuedLogBytes, -length);
+            }
+        }
+
+        internal static Task RewriteAsync(string path, string[] lines, Encoding encoding)
+            => RewriteAsync(path, lines, encoding, FinishTimeout, File.WriteAllLines);
+
+        internal static Task RewriteAsync(string path, string[] lines, Encoding encoding, TimeSpan timeout,
+            Action<string, string[], Encoding> rewrite, TimeProvider clock = null, TimeSpan? retryDelay = null)
+            => RewriteCore(path, lines, encoding, timeout, rewrite, clock, retryDelay).WaitTask;
+
+        // タイムアウト後も背後で続く書き込み作業を直接待てるよう、待機タスクと作業タスクの両方を返す。
+        internal static (Task WaitTask, Task WorkTask) RewriteCore(string path, string[] lines, Encoding encoding,
+            TimeSpan timeout, Action<string, string[], Encoding> rewrite, TimeProvider clock = null,
+            TimeSpan? retryDelay = null)
+        {
+            path = Path.GetFullPath(path);
+            lines ??= Array.Empty<string>();
+            var stop = new CancellationTokenSource();
+            var attempts = 0;
+            var work = StartExclusiveWrite(path, "整形ログの書き込み", () =>
+            {
+                RunWithRetry(path, "整形ログの書き込み", retryDelay ?? RetryDelay, stop.Token,
+                    attempt => Volatile.Write(ref attempts, attempt), () =>
+                    {
+                        // 書き込み開始前に親ディレクトリが消えていても書けるようにする。
+                        var parent = Path.GetDirectoryName(path);
+                        if (!string.IsNullOrEmpty(parent))
+                        {
+                            Directory.CreateDirectory(parent);
+                        }
+                        rewrite(path, lines, encoding);
+                    });
+                return Task.CompletedTask;
+            });
+            var waitTask = WaitForWriteAsync(work, stop, timeout, path, "整形ログの書き込み",
+                () => Volatile.Read(ref attempts), clock);
+            return (waitTask, work);
         }
 
         public void Write(byte[] array, int offset, int length)
         {
-            byte[] data = new byte[length];
-            Array.Copy(array, 0, data, 0, length);
-            writeQ.Post(data);
+            // 引数検証は予約より先に行う（予約後の例外でカウンタが漏れるのを防ぐ）。
+            ArgumentNullException.ThrowIfNull(array);
+            ArgumentOutOfRangeException.ThrowIfNegative(offset);
+            ArgumentOutOfRangeException.ThrowIfNegative(length);
+            if (offset > array.Length - length)
+            {
+                throw new ArgumentException("offset と length が配列の範囲を超えています。");
+            }
+
+            // 書き込み側が止まっている間も供給側は止まらないため、上限を超えた分は捨てる。
+            // ログが欠落してもエンコード本体は継続させる（従来の「ログが書けなくても処理を続行」という方針）。
+            if (!TryReserveQueued(length))
+            {
+                Interlocked.Add(ref droppedLogBytes, length);
+                return;
+            }
+
+            try
+            {
+                byte[] data = new byte[length];
+                Array.Copy(array, offset, data, 0, length);
+                if (!writeQ.Post(data))
+                {
+                    ReleaseQueued(length);
+                    Interlocked.Add(ref droppedLogBytes, length);
+                }
+            }
+            catch (Exception)
+            {
+                ReleaseQueued(length);
+                throw;
+            }
         }
     }
 
