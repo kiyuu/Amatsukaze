@@ -921,6 +921,10 @@ tstring ConfigWrapper::getResumeDir() const {
     return conf.resumeDir;
 }
 
+tstring ConfigWrapper::getAnalysisCachePath() const {
+    return conf.analysisCachePath;
+}
+
 tstring ConfigWrapper::getSrcFilePath() const {
     return conf.srcFilePath;
 }
@@ -1314,6 +1318,15 @@ tstring ConfigWrapper::getDivFilePath() const {
 
 bool ConfigWrapper::isCopyTrimAVSEnabled() const {
     return conf.copyTrimAVS;
+}
+
+bool ConfigWrapper::isOutputChapterExeEnabled() const {
+    return conf.outputChapterExe;
+}
+
+tstring ConfigWrapper::getChapterExeOutputPath(int vindex) const {
+    // 入力TSと同じディレクトリに、映像番号付きで出力する (例: program.ts.chapter_exe0.txt)
+    return StringFormat(_T("%s.chapter_exe%d.txt"), getSrcFileOriginalPath().c_str(), vindex);
 }
 
 bool ConfigWrapper::isWebVTTEnabled() const {
@@ -2035,6 +2048,7 @@ void ConfigWrapper::dump() const {
     if (conf.mode == _T("cm")) {
         ctx.infoF(_T("Trim・分割点情報をコピー: %s"), conf.copyTrimAVS ? _T("有効") : _T("無効"));
     }
+    ctx.infoF(_T("chapter_exeの解析結果を入力ディレクトリに出力: %s"), conf.outputChapterExe ? _T("有効") : _T("無効"));
 }
 
 void ConfigWrapper::CreateTempDir() {

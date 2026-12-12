@@ -137,7 +137,8 @@ static void printHelp(const tchar* bin) {
         "  --whisper-parallel      Whisperによる字幕生成を映像エンコードと並列実行する\n"
         "  --trimavs <パス>    CMカット用Trim AVSファイルへのパス。メインファイルのCMカット出力でのみ使用される。\n"
         "  --divfile <パス>    出力分割点ファイルへのパス。メインファイルでのみ使用される。\n"
-        "  --copy-trimavs      CM解析のみ実行時にTrim・分割点情報を入力ディレクトリにコピーする\n"))
+        "  --copy-trimavs      CM解析のみ実行時にTrim・分割点情報を入力ディレクトリにコピーする\n"
+        "  --output-chapter-exe chapter_exeの解析結果を入力ディレクトリに<入力ファイル名>.chapter_exe<映像番号>.txtとして出力する\n"))
         + AMATSUKAZECLI_HELP_NICOASS_LINE
         + AMATSUKAZECLI_HELP_NICOJKASS_LINE
         + _T(
@@ -171,6 +172,8 @@ static void printHelp(const tchar* bin) {
         "  --no-remove-tmp     一時ファイルを削除せずに残す\n"
         "                      デフォルトは60fpsタイミングで生成\n"
         "  --resume-dir <パス> 保存済み一時フォルダを再利用する\n"
+        "  --analysis-cache <パス> ロゴ解析結果を保存・再利用する\n"
+        "                      ChapterExeとJLSは通常どおり実行する\n"
         "  --timefactor <数値>  x265やNVEncで疑似VFRレートコントロールするときの時間レートファクター[0.25]\n"
         "  --pmt-cut <数値>:<数値>  PMT変更でCM認識するときの最大CM認識時間割合。全再生時間に対する割合で指定する。\n"
         "                      例えば 0.1:0.2 とすると開始10%%までにPMT変更があった場合はそのPMT変更までをCM認識する。\n"
@@ -715,8 +718,16 @@ static void parseOneOption(int argc, const tchar* argv[], int& i, Config& conf, 
         conf.resumeDir = pathNormalize(getParam(argc, argv, i++));
         return;
     }
+    if (key == _T("--analysis-cache")) {
+        conf.analysisCachePath = pathNormalize(getParam(argc, argv, i++));
+        return;
+    }
     if (key == _T("--copy-trimavs")) {
         conf.copyTrimAVS = true;
+        return;
+    }
+    if (key == _T("--output-chapter-exe")) {
+        conf.outputChapterExe = true;
         return;
     }
     if (key == _T("--nicoass")) {
@@ -991,6 +1002,7 @@ static std::unique_ptr<ConfigWrapper> parseArgs(AMTContext& ctx, int argc, const
     conf.whisperOption = _T("");
     conf.whisperParallel = false;
     conf.copyTrimAVS = false;
+    conf.outputChapterExe = false;
     conf.noLogoInCM = false;
 
     for (int i = 1; i < argc; i++) {
@@ -1151,6 +1163,14 @@ static std::unique_ptr<ConfigWrapper> parseArgs(AMTContext& ctx, int argc, const
         conf.srcFilePathOrg = conf.srcFilePath;
     }
 
+    validateAnalysisCachePathConflict(conf.analysisCachePath, conf.resumeDir);
+
+    if (!conf.analysisCachePath.empty()
+        && (rgy_path_is_same(conf.analysisCachePath, conf.srcFilePath)
+            || rgy_path_is_same(conf.analysisCachePath, conf.srcFilePathOrg))) {
+        THROW(ArgumentException, "解析キャッシュの出力先に入力TSは指定できません");
+    }
+
     return std::unique_ptr<ConfigWrapper>(new ConfigWrapper(ctx, conf));
 }
 
@@ -1228,6 +1248,11 @@ static int parseCommandLineForTest(int argc, const tchar* const* argv,
         addInt(_T("sar_y"), setting->getUserSAR().second);
         add(_T("logo"), join(setting->getLogoPath()));
         add(_T("erase_logo"), join(setting->getEraseLogoPath()));
+        add(_T("resume_dir"), setting->getResumeDir());
+        add(_T("analysis_cache"), setting->getAnalysisCachePath());
+        addInt(_T("output_chapter_exe"), setting->isOutputChapterExeEnabled());
+        add(_T("chapter_exe_output0"), setting->getChapterExeOutputPath(0));
+        add(_T("chapter_exe_output1"), setting->getChapterExeOutputPath(1));
         *outputLength = text.size();
         if (output == nullptr || outputCapacity < text.size() + 1) return RESULT_BUFFER_TOO_SMALL;
         std::copy(text.begin(), text.end(), output);

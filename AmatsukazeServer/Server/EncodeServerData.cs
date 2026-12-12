@@ -519,6 +519,8 @@ namespace Amatsukaze.Server
         [DataMember]
         public bool NoRemoveTmp { get; set; }
         [DataMember]
+        public bool EnableAnalysisReuse { get; set; }
+        [DataMember]
         public bool DisableLogFile { get; set; }
         [DataMember]
         public bool EnableCMLogFile { get; set; }
@@ -1198,6 +1200,7 @@ namespace Amatsukaze.Server
             keyValueBool("エンコードログファイルを出力先に生成しない", profile.DisableLogFile);
             keyValueBool("CM解析ログファイルを出力先に生成する", profile.EnableCMLogFile);
             keyValueBool("一時ファイルを削除せずに残す", profile.NoRemoveTmp);
+            keyValueBool("解析結果を保存・再利用する", profile.EnableAnalysisReuse);
             keyValue("PMT更新によるCM認識", profile.EnablePmtCut
                 ? string.Format("{0}:{1}", profile.PmtCutHeadRate, profile.PmtCutTailRate) : "なし");
             keyValue("ロゴ最長フェードフレーム数指定", profile.EnableMaxFadeLength ? profile.MaxFadeLength.ToString() : "なし");
@@ -1359,6 +1362,9 @@ namespace Amatsukaze.Server
         // CM解析のみ実行時にTrim・分割点情報を入力ディレクトリにコピーする
         [DataMember]
         public bool CopyTrimAVS { get; set; }
+        // chapter_exeの解析結果を入力ディレクトリに<入力ファイル名>.chapter_exe<映像番号>.txtとして出力する
+        [DataMember]
+        public bool OutputChapterExe { get; set; }
         [DataMember]
         public bool SchedulingEnabled { get; set; }
         [DataMember]
