@@ -22,9 +22,10 @@ jobs:
           fetch-depth: 0
       - name: Build test image
         run: |
-          docker pull ghcr.io/${{ github.repository_owner }}/amatsukaze-builder:ubuntu2404 || true
+          # ベースイメージはrigayaの公開イメージを使う(フォーク側の名前空間には公開イメージがないため)
+          docker pull ghcr.io/rigaya/amatsukaze-builder:ubuntu2404 || true
           docker build \
-            --build-arg GHCR_OWNER=${{ github.repository_owner }} \
+            --build-arg GHCR_OWNER=rigaya \
             --tag amatsukaze-native-tests \
             --file docker/docker_ubuntu2404 .
       - name: Build and run

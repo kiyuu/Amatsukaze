@@ -29,9 +29,10 @@ jobs:
       - name: Build native
         run: |
           # 古いキャッシュを掴まないよう、ベースイメージを明示的に取得する
-          docker pull ghcr.io/${{ github.repository_owner }}/amatsukaze-builder:ubuntu2004 || true
+          # ベースイメージはrigayaの公開イメージを使う(フォーク側の名前空間には公開イメージがないため)
+          docker pull ghcr.io/rigaya/amatsukaze-builder:ubuntu2004 || true
           docker build \
-            --build-arg GHCR_OWNER=${{ github.repository_owner }} \
+            --build-arg GHCR_OWNER=rigaya \
             --tag build_amatsukaze_native \
             --file docker/docker_ubuntu2004 ./
           docker run -dit --rm \
@@ -84,11 +85,11 @@ jobs:
       - name: Check wasm-tools workload
         run: |
           # jobs.container は可変タグの古いイメージがrunnerに残る場合があるため、明示的にpullする。
-          docker pull ghcr.io/${{ github.repository_owner }}/amatsukaze-builder:ubuntu2404
+          docker pull ghcr.io/rigaya/amatsukaze-builder:ubuntu2404
           # wasm-tools が無いとWebUIが最適化なしで発行され、静かにサイズが増える。
           # ベースイメージ側で入れているので、無い場合はイメージが古い。
           if ! docker run --rm \
-            ghcr.io/${{ github.repository_owner }}/amatsukaze-builder:ubuntu2404 \
+            ghcr.io/rigaya/amatsukaze-builder:ubuntu2404 \
             dotnet workload list | grep -q "wasm-tools"; then
             echo "wasm-toolsワークロードがありません。build_base_image.ymlを再実行してベースイメージを更新してください。" >&2
             exit 1
@@ -98,7 +99,7 @@ jobs:
         run: |
           docker run --rm \
             -v "${{ github.workspace }}:/work" \
-            ghcr.io/${{ github.repository_owner }}/amatsukaze-builder:ubuntu2404 \
+            ghcr.io/rigaya/amatsukaze-builder:ubuntu2404 \
             bash -lc 'git config --global --add safe.directory /work && cd /work && ./scripts/build.sh buildAmatsukaze/Amatsukaze --dotnet-only'
 
       - name: Pack .NET tree
@@ -188,11 +189,11 @@ jobs:
           tar -xJf parts/hwenc_vpp_preview/HWEncVppPreviewCLI_0.02_linux-x64.tar.xz -C pkg/exe_files HWEncVppPreviewCLI
           test -x pkg/exe_files/HWEncVppPreviewCLI
           python3 scripts/check_filter_preview_engine.py pkg/exe_files/HWEncVppPreviewCLI
-          docker pull "ghcr.io/${{ github.repository_owner }}/amatsukaze-builder:ubuntu2004"
+          docker pull "ghcr.io/rigaya/amatsukaze-builder:ubuntu2004"
           docker run --rm \
             -v "${{ github.workspace }}:/work" \
             -w /work \
-            "ghcr.io/${{ github.repository_owner }}/amatsukaze-builder:ubuntu2004" \
+            "ghcr.io/rigaya/amatsukaze-builder:ubuntu2004" \
             bash ./scripts/build_dep_tools.sh \
               --assets-only \
               --package-dir /work/pkg \
