@@ -374,7 +374,7 @@ namespace Amatsukaze.Server
             }
         }
 
-        private LogItem FailLogItem(QueueItem item, string profile, string reason, DateTime start, DateTime finish)
+        private static LogItem FailLogItem(QueueItem item, string profile, string reason, DateTime start, DateTime finish)
         {
             return new LogItem()
             {
@@ -472,7 +472,7 @@ namespace Amatsukaze.Server
             };
         }
 
-        private CheckLogItem MakeCheckLogItem(ProcMode mode, bool success,
+        private static CheckLogItem MakeCheckLogItem(ProcMode mode, bool success,
             QueueItem item, string profile, string reason, DateTime start, DateTime finish)
         {
             return new CheckLogItem()
@@ -523,6 +523,48 @@ namespace Amatsukaze.Server
                 return enableCMLogFile ? dstPath + "-cm.log" : null;
             }
             return disableLogFile ? null : dstPath + "-enc.log";
+        }
+
+        // 出力ログの親ディレクトリはプロセス起動前に作る。
+        // 失敗を起動後まで持ち越すと、長いエンコードを完走してから判明することになるためfail-fastさせる。
+        // 共有フォルダが無応答でも待機に期限を付け、タイムアウトでfail-fastさせる。
+        internal static async Task PrepareOutputLogDirectoryAsync(string logpath,
+            TimeSpan? timeout = null, TimeProvider clock = null, Action<string> createDirectory = null)
+        {
+            if (logpath == null)
+            {
+                return;
+            }
+            var parent = Path.GetDirectoryName(logpath);
+            if (string.IsNullOrEmpty(parent))
+            {
+                return;
+            }
+            var create = Task.Run(() =>
+            {
+                if (createDirectory != null)
+                {
+                    createDirectory(parent);
+                }
+                else
+                {
+                    Directory.CreateDirectory(parent);
+                }
+            });
+            try
+            {
+                await create.WaitAsync(timeout ?? LogWriter.FinishTimeout,
+                    clock ?? TimeProvider.System, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                // タイムアウト後も背後で続く作成の失敗を観測しておく。
+                _ = create.ContinueWith(completed =>
+                {
+                    _ = completed.Exception;
+                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                throw new TimeoutException($"出力ログの親ディレクトリの作成を待機中にタイムアウトしました: {parent}");
+            }
         }
 
         internal static string GetAnalysisCachePath(QueueItem item)
@@ -997,10 +1039,7 @@ namespace Amatsukaze.Server
                     Path.GetFileName(localdst)) + "-enc.json";
                 string logpath = GetOutputLogPath(
                     item.Mode, dstpath, profile.DisableLogFile, profile.EnableCMLogFile);
-                if (logpath != null)
-                {
-                    Directory.CreateDirectory(Path.GetDirectoryName(logpath));
-                }
+                await PrepareOutputLogDirectoryAsync(logpath);
                 string jlscmd = (serviceSetting?.DisableCMCheck ?? true) ?
                     null :
                     (!string.IsNullOrEmpty(profile.JLSCommandFile) ? profile.JLSCommandFile
@@ -1059,6 +1098,10 @@ namespace Amatsukaze.Server
 
                 int exitCode = -1;
                 logText = new RollingTextLines(1 * 1024 * 1024);
+                string[] finishedLog = null;
+                var logBase = item.IsCheck
+                    ? server.GetCheckLogFileBase(item.EncodeStart)
+                    : server.GetLogFileBase(item.EncodeStart);
 
                 try
                 {
@@ -1089,7 +1132,16 @@ namespace Amatsukaze.Server
                         {
                             if (logpath != null)
                             {
-                                logWriter = new LogWriter(logpath);
+                                try
+                                {
+                                    logWriter = new LogWriter(logpath);
+                                }
+                                catch (Exception error)
+                                {
+                                    // ログファイルを作れなくても、起動したエンコードは続行させる。
+                                    logWriter = null;
+                                    AddLogSafely(Id, $"エンコードログの作成に失敗しました。処理を続行します: {logpath}", error);
+                                }
                             }
 
                             // 起動コマンドをログ出力
@@ -1116,8 +1168,9 @@ namespace Amatsukaze.Server
                         }
                         finally
                         {
-                            logWriter?.Close();
+                            var writer = logWriter;
                             logWriter = null;
+                            finishedLog = await FinishProcessLogSafelyAsync(logBase + ".txt", writer);
                         }
 
                         exitCode = p.Process.ExitCode;
@@ -1152,36 +1205,15 @@ namespace Amatsukaze.Server
                 DateTime finish = DateTime.Now;
                 item.EncodeTime = finish - start;
 
-                if (needCopy)
+                if (localsrc != null)
                 {
-                    File.Delete(localsrc);
+                    await DeleteTemporaryInputAsync(localsrc, null, Id);
+                    localsrc = null;
                 }
 
-                // ログを整形したテキストに置き換える
-                if (logpath != null)
-                {
-                    using (var fs = new StreamWriter(File.Create(logpath), Util.AmatsukazeDefaultEncoding))
-                    {
-                        foreach (var str in logText.TextLines)
-                        {
-                            fs.WriteLine(str);
-                        }
-                    }
-                }
-
-                // 専用フォルダにログを出力
-                string logbase = item.IsCheck
-                    ? server.GetCheckLogFileBase(start)
-                    : server.GetLogFileBase(start);
-                Directory.CreateDirectory(Path.GetDirectoryName(logbase));
-                string dstlog = logbase + ".txt";
-                using (var fs = new StreamWriter(File.Create(dstlog), Util.AmatsukazeDefaultEncoding))
-                {
-                    foreach (var str in logText.TextLines)
-                    {
-                        fs.WriteLine(str);
-                    }
-                }
+                // ログを整形したテキストに置き換える。
+                // 整形ログの書き換えに失敗しても成果物のコピーや完了判定は止めない。
+                await RewriteLogSafelyAsync(logpath, finishedLog);
 
                 logText = null;
 
@@ -1208,13 +1240,8 @@ namespace Amatsukaze.Server
                 }
                 else
                 {
-                    // 出力Jsonを専用フォルダにコピー
-                    if (File.Exists(json))
-                    {
-                        string dstjson = logbase + ".json";
-                        File.Move(json, dstjson);
-                        json = dstjson;
-                    }
+                    // 出力Jsonを専用フォルダにコピー（移動に失敗しても元のjsonで判定を続ける）
+                    json = await MoveEncodeJsonSafelyAsync(json, logBase);
 
                     if (exitCode == 0 && item.State != QueueState.Canceled)
                     {
@@ -1296,8 +1323,216 @@ namespace Amatsukaze.Server
             {
                 if (tmpBase != null)
                 {
-                    File.Delete(tmpBase);
+                    await DeleteTemporaryInputAsync(localsrc, tmpBase, Id);
                 }
+            }
+        }
+
+        // Safely付きのラッパーは、処理完了後のfinallyや完了判定の前段で呼ばれるため、例外種別で絞らず全ての例外を吸収する。
+        // 種別で素通しすると、本来の処理の例外をマスクしたり、エンコードの成否に関係ないログ側の失敗でジョブまで失敗扱いにしたりするため。
+        // 吸収した例外はサーバーログに残すよう試みる。ただし記録自体が失敗した場合はAddLogSafelyが握り潰すため残らないことがありうる。
+
+        // ログ通知自体の失敗で、吸収したはずの失敗を再浮上させない。
+        private static void AddLogSafely(int workerId, string message, Exception error)
+        {
+            try
+            {
+                Util.AddLog(workerId, message, error);
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        internal async Task RewriteLogSafelyAsync(string logpath, string[] finishedLog,
+            TimeSpan? timeout = null, TimeProvider clock = null, TimeSpan? retryDelay = null)
+        {
+            if (logpath == null || finishedLog == null)
+            {
+                return;
+            }
+            try
+            {
+                await LogWriter.RewriteCore(logpath, finishedLog, Util.AmatsukazeDefaultEncoding,
+                    timeout ?? LogWriter.FinishTimeout, File.WriteAllLines, clock, retryDelay).WaitTask;
+            }
+            catch (Exception error)
+            {
+                AddLogSafely(Id, $"整形ログの書き換えに失敗しました。処理を続行します: {logpath}", error);
+            }
+        }
+
+        internal async Task<string> MoveEncodeJsonSafelyAsync(string json, string logBase,
+            TimeSpan? timeout = null, TimeProvider clock = null, Action<string, string> copyFile = null)
+        {
+            var dstjson = logBase + ".json";
+            var abandoned = 0;
+            // 移動先が無応答でも判定処理を止めないよう、同期的なコピーはバックグラウンドで実行して待機に期限を付ける。
+            // タイムアウト後は元ファイルを削除しない。元パスで読み取る判定処理と競合しないためである。
+            var move = Task.Run(() =>
+            {
+                if (!File.Exists(json))
+                {
+                    return false;
+                }
+                if (copyFile != null)
+                {
+                    copyFile(json, dstjson);
+                }
+                else
+                {
+                    File.Copy(json, dstjson);
+                }
+                if (Volatile.Read(ref abandoned) == 0)
+                {
+                    File.Delete(json);
+                }
+                return true;
+            });
+            // タイムアウト後に遅れて終わった移動の失敗・完了を観測し、記録に残す。
+            _ = move.ContinueWith(completed =>
+            {
+                if (Volatile.Read(ref abandoned) == 0)
+                {
+                    return;
+                }
+                if (completed.IsFaulted)
+                {
+                    AddLogSafely(Id, $"エンコード結果JSONの移動がタイムアウト後に失敗しました。元の場所のJSONで判定を続行します: {json}",
+                        completed.Exception);
+                }
+                else if (completed.Status == TaskStatus.RanToCompletion && completed.Result)
+                {
+                    AddLogSafely(Id, $"エンコード結果JSONの移動がタイムアウト後に完了しました。移動先: {dstjson}", null);
+                }
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            try
+            {
+                var moved = await move.WaitAsync(timeout ?? LogWriter.FinishTimeout,
+                    clock ?? TimeProvider.System, CancellationToken.None).ConfigureAwait(false);
+                return moved ? dstjson : json;
+            }
+            catch (TimeoutException error)
+            {
+                Volatile.Write(ref abandoned, 1);
+                AddLogSafely(Id, $"エンコード結果JSONの移動を待機中にタイムアウトしました。元の場所のまま処理を続行します: {json}", error);
+                return json;
+            }
+            catch (Exception error)
+            {
+                AddLogSafely(Id, $"エンコード結果JSONの移動に失敗しました。元の場所のまま処理を続行します: {json}", error);
+                return json;
+            }
+        }
+
+        internal async Task<string[]> FinishProcessLogAsync(string localPath, LogWriter writer,
+            TimeSpan? timeout = null, TimeProvider clock = null)
+        {
+            async Task CloseWriterAsync()
+            {
+                if (writer != null)
+                {
+                    await writer.CloseAsync(timeout ?? LogWriter.FinishTimeout, clock);
+                }
+            }
+
+            string[] lines;
+            try
+            {
+                Flush();
+                lines = logText.TextLines.ToArray();
+                var parent = Path.GetDirectoryName(localPath);
+                if (!string.IsNullOrEmpty(parent))
+                {
+                    Directory.CreateDirectory(parent);
+                }
+                File.WriteAllLines(localPath, lines, Util.AmatsukazeDefaultEncoding);
+            }
+            catch (Exception primaryError)
+            {
+                // 本体の例外を優先して伝播させる。Closeの例外は本体をマスクせず、記録だけする。
+                try
+                {
+                    await CloseWriterAsync();
+                }
+                catch (Exception closeError)
+                {
+                    AddLogSafely(Id, $"エンコードログの確定とクローズの両方に失敗しました: {localPath}", closeError);
+                }
+                throw;
+            }
+            await CloseWriterAsync();
+            return lines;
+        }
+
+        // ログの確定に失敗しても、完了したエンコードの成果物処理まで巻き込まない。
+        // 失敗はサーバーログに残すよう試み、整形ログ用の行スナップショットだけは返す。
+        internal async Task<string[]> FinishProcessLogSafelyAsync(string localPath, LogWriter writer,
+            TimeSpan? timeout = null, TimeProvider clock = null)
+        {
+            try
+            {
+                return await FinishProcessLogAsync(localPath, writer, timeout, clock);
+            }
+            catch (Exception error)
+            {
+                AddLogSafely(Id, $"エンコードログの確定に失敗しました。処理を続行します: {localPath}", error);
+                try
+                {
+                    Flush();
+                    return logText?.TextLines.ToArray();
+                }
+                catch (Exception)
+                {
+                    // 行スナップショットが取れない場合は整形しなおさず、生ログをそのまま残すためnullを返す。
+                    return null;
+                }
+            }
+        }
+
+        internal static Task DeleteTemporaryInputAsync(string inputCopy, string reservation, int workerId)
+            => DeleteTemporaryInputAsync(inputCopy, reservation, workerId, TimeSpan.FromSeconds(5), TimeProvider.System);
+
+        internal static async Task DeleteTemporaryInputAsync(string inputCopy, string reservation, int workerId,
+            TimeSpan timeout, TimeProvider clock, Action<string> deleteFile = null)
+        {
+            var cleanup = Task.Run(() =>
+            {
+                foreach (var path in new[] { inputCopy, reservation })
+                {
+                    if (path == null)
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        if (deleteFile != null)
+                        {
+                            deleteFile(path);
+                        }
+                        else
+                        {
+                            File.Delete(path);
+                        }
+                    }
+                    catch (Exception error) when (error is IOException || error is UnauthorizedAccessException)
+                    {
+                        AddLogSafely(workerId, $"一時入力の削除に失敗: {path}", error);
+                    }
+                }
+            });
+            try
+            {
+                await cleanup.WaitAsync(timeout, clock ?? TimeProvider.System, CancellationToken.None);
+            }
+            catch (TimeoutException error)
+            {
+                AddLogSafely(workerId, $"一時入力の削除を待機中にタイムアウト: {inputCopy ?? reservation}", error);
+            }
+            catch (Exception error)
+            {
+                // `finally` から呼ばれるため、本体や進行中の例外をマスクしないようここで止める。
+                AddLogSafely(workerId, $"一時入力の削除に失敗: {inputCopy ?? reservation}", error);
             }
         }
 
@@ -1611,6 +1846,7 @@ namespace Amatsukaze.Server
             }
             finally
             {
+                logText = null;
                 item = null;
             }
         }
